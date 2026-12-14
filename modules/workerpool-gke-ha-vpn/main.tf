@@ -16,7 +16,7 @@
 
 module "vpn_ha_1" {
   source     = "terraform-google-modules/vpn/google//modules/vpn_ha"
-  version    = "~> 2.3.0, != 2.3.2"
+  version    = "7.1.0"
   project_id = var.project_id
   labels     = var.labels
   region     = var.location
@@ -69,7 +69,7 @@ module "vpn_ha_1" {
 
 module "vpn_ha_2" {
   source     = "terraform-google-modules/vpn/google//modules/vpn_ha"
-  version    = "~> 2.3.0, != 2.3.2"
+  version    = "~> 7.1"
   project_id = var.gke_project
   labels     = var.labels
   region     = var.gke_location
