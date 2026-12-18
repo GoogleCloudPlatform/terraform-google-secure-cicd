@@ -381,6 +381,54 @@ resource "google_project_iam_member" "sa_secrets_admin" {
   role    = "roles/secretmanager.admin"
   member  = "serviceAccount:${local.app_infra_pipeline_service_accounts["${var.business_code}-example-app"]}"
 }
+
+resource "google_compute_network_firewall_policy_rule" "allow_gke_master_egress" {
+  project         = module.secure_cicd_project.project_id # or remote state output in 5-app-infra
+  firewall_policy = "fp-${var.business_code}-firewalls"
+  priority        = 1100
+  rule_name       = "fw-${var.business_code}-svpc-1100-e-a-allow-gke-master-tcp-443-10250"
+  direction       = "EGRESS"
+  action          = "allow"
+  description     = "Allow egress from GKE worker nodes to private cluster master control planes"
+  enable_logging  = true
+
+  match {
+    # Deterministic master CIDRs from standalone_single_project/gke.tf (172.16.{1,2,3}.0/28)
+    dest_ip_ranges = [
+      "172.16.1.0/28",
+      "172.16.2.0/28",
+      "172.16.3.0/28",
+    ]
+    layer4_configs {
+      ip_protocol = "tcp"
+      ports       = ["443", "10250"]
+    }
+  }
+}
+
+resource "google_compute_network_firewall_policy_rule" "allow_gke_cluster_internal_egress" {
+  project         = module.secure_cicd_project.project_id # or remote state output in 5-app-infra
+  firewall_policy = "fp-${var.business_code}-firewalls"
+  priority        = 1200
+  rule_name       = "fw-${var.business_code}-svpc-1200-e-a-allow-gke-cluster-internal"
+  direction       = "EGRESS"
+  action          = "allow"
+  description     = "Allow intra-cluster egress between GKE pods and services (including CoreDNS)"
+  enable_logging  = true
+
+  match {
+    # Pod and service secondary ranges defined on the GKE subnets
+    dest_ip_ranges = [
+      "10.1.128.0/17", "10.11.0.0/20", # dev pods & services
+      "10.2.128.0/17", "10.12.0.0/20", # qa pods & services
+      "10.3.128.0/17", "10.13.0.0/20", # prod pods & services
+    ]
+    layer4_configs { ip_protocol = "tcp" }
+    layer4_configs { ip_protocol = "udp" }
+    layer4_configs { ip_protocol = "icmp" }
+  }
+}
+
 ```
 
 ### 1.2. Export Project Outputs
@@ -433,7 +481,18 @@ output "env_secrets_project_id" {
 }
 ```
 
-### 1.3. Create Cloud Build 2nd-Gen Authentication Secrets (GitHub or GitLab)
+### 1.3. Add the source of secrets project id
+
+Add the local env_secrets_project_id in `gcp-projects/modules/base_env/remote.tf`:
+
+```hcl
+locals{
+  ...
+  env_secrets_project_id = data.terraform_remote_state.environments_env.outputs.env_secrets_project_id
+}
+```
+
+### 1.4. Create Cloud Build 2nd-Gen Authentication Secrets (GitHub or GitLab)
 
 The Secure CI/CD module supports two external Git repository providers using Cloud Build 2nd-generation connections:
 - **GitHub (`repository_type = "GITHUB"`)**
@@ -448,16 +507,25 @@ echo "Secrets Project ID: ${SECRETS_PROJECT_ID}"
 ```
 
 #### Option A: GitHub Authentication Secrets (`repository_type = "GITHUB"`)
-When deploying with GitHub, create the GitHub Personal Access Token (PAT) and GitHub App ID secrets:
+When deploying with GitHub, create the GitHub Personal Access Token (PAT) and GitHub App ID secrets.
+
+The Github PAT needs to be a Token (classic) with the following permissions:
+
+- repo
+  - repo:status
+  - repo_deployment
+  - public_repo
+  - repo:invite
+  - security_events
+- user
+  - read:user
 
 1. **GitHub Personal Access Token (`github-pat`)**:
    ```bash
    echo -n "<YOUR_GITHUB_PERSONAL_ACCESS_TOKEN>" | gcloud secrets create github-pat \
      --project=${SECRETS_PROJECT_ID} \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 2. **GitHub App ID (`github-app-id`)**:
@@ -465,9 +533,7 @@ When deploying with GitHub, create the GitHub Personal Access Token (PAT) and Gi
    echo -n "<YOUR_GITHUB_APP_ID>" | gcloud secrets create github-app-id \
      --project=${SECRETS_PROJECT_ID} \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 #### Option B: GitLab Authentication Secrets (`repository_type = "GITLAB"`)
@@ -479,9 +545,7 @@ When deploying with GitLab (GitLab.com or self-hosted GitLab Enterprise), create
    echo -n "<YOUR_GITLAB_AUTHORIZER_PAT>" | gcloud secrets create gitlab-pat \
      --project=${SECRETS_PROJECT_ID} \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 2. **GitLab Read Authorizer Token (`gitlab-read-token`)**:
@@ -490,9 +554,7 @@ When deploying with GitLab (GitLab.com or self-hosted GitLab Enterprise), create
    echo -n "<YOUR_GITLAB_READ_TOKEN>" | gcloud secrets create gitlab-read-token \
      --project=${SECRETS_PROJECT_ID} \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 3. **GitLab Webhook Secret (`gitlab-webhook-secret`)**:
@@ -501,23 +563,62 @@ When deploying with GitLab (GitLab.com or self-hosted GitLab Enterprise), create
    openssl rand -base64 24 | tr -d '\n' | gcloud secrets create gitlab-webhook-secret \
      --project=${SECRETS_PROJECT_ID} \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 > [!IMPORTANT]
-> **Why Explicit Secret Replication & Rotation Policy Configuration Is Critical:**
+> **Why Explicit Secret Replication Configuration Is Critical:**
 > - **Replication Policy:** In enterprise environments governed by Google Cloud Foundation, organization policies (`constraints/gcp.resourceLocations` or `constraints/secretmanager.restrictReplication`) enforce strict data residency and high availability requirements. Explicitly specifying `--replication-policy="automatic"` (or user-managed regional replication matching your Foundation primary/secondary regions) ensures your secrets conform to organization policy constraints and maintain high availability across regions.
-> - **30-Day Rotation Schedule:** Setting `--rotation-period="2592000s"` (30 days) enforces security compliance for rotating external API access credentials.
 > - **Cross-Project Access:** In Foundation Step 1.1, the resource `google_project_iam_member.sa_secrets_admin` automatically grants `roles/secretmanager.admin` on the secrets project to the application infrastructure pipeline service account (`sa-tf-bu1-example-app@...`). This allows Terraform to verify the secrets and grant Cloud Build's Service Agent (`service-<PROJECT_NUMBER>@gcp-sa-cloudbuild.iam.gserviceaccount.com`) read access (`roles/secretmanager.secretAccessor`) during GitHub/GitLab connection provisioning.
 
-### 1.4. Commit and Apply `4-projects`
+### 1.5 Activate the Service Usage APIs
+
+Some APIs needs to be enabled to be used in the next steps, so modify the activate_apis block according to the deployment type.
+
+#### Option A: GitHub (`repository_type = "GITHUB"`)
+
+In the file `gcp-projects/modules/app_infra_pipeline_github/main.tf`, inside the `module "app_infra_project"` add the following APIs (Cloud Build, Cloud KMS, Service Usage) on the activate_apis variable:
+
+```hcl
+activate_apis = distinct(concat(compact([
+    "cloudbuild.googleapis.com",      # --- Cloudbuild
+    "cloudkms.googleapis.com",        # --- Cloud KMS
+    "serviceusage.googleapis.com",    # --- Service Usage
+    "iam.googleapis.com",
+    "iamcredentials.googleapis.com",
+    "sts.googleapis.com",
+    "artifactregistry.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    var.enable_confidential_space ? "confidentialcomputing.googleapis.com" : ""
+  ]), var.activate_apis))
+```
+
+#### Option B: GitLab (`repository_type = "GITLAB"`)
+
+In the file `gcp-projects/modules/app_infra_pipeline_gitlab/main.tf`, inside the `module "app_infra_project"` add the following APIs (Cloud Build, Cloud KMS, Service Usage) on the activate_apis variable:
+
+```hcl
+activate_apis = distinct(concat(compact([
+    "cloudbuild.googleapis.com",      # --- Cloudbuild
+    "cloudkms.googleapis.com",        # --- Cloud KMS
+    "serviceusage.googleapis.com",    # --- Service Usage
+    "iam.googleapis.com",
+    "iamcredentials.googleapis.com",
+    "sts.googleapis.com",
+    "artifactregistry.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    var.enable_confidential_space ? "confidentialcomputing.googleapis.com" : ""
+  ]), var.activate_apis))
+```
+
+### 1.5. Commit and Apply `4-projects`
 
 ```bash
 cd gcp-projects
 git checkout production
-git add modules/base_env/secure_cicd_ncc_project.tf modules/base_env/outputs.tf business_unit_1/production/outputs.tf
+git add modules/base_env/secure_cicd_ncc_project.tf modules/base_env/outputs.tf business_unit_1/production/outputs.tf modules/base_env/remote.tf
+# ATTENTION: Modify which file will be added according to the deployment, in Github case:
+git add modules/app_infra_pipeline_github/main.tf
 git commit -m "feat: add secure cicd workload project and spoke vpc"
 git push origin production
 ```
@@ -551,6 +652,12 @@ When VPC Service Controls are enforced (`enforce_vpcsc = true`), you must declar
 
 ### 2.1. Retrieve Project Numbers of All Participating Foundation Projects
 
+We assume that you are on the gcp-projects folder, following the previous instructions, so go back to the main deploy folder:
+
+```bash
+cd ..
+```
+
 Retrieve the numeric project IDs for all participating projects from your Foundation remote states:
 
 ```bash
@@ -562,7 +669,7 @@ export BUSINESS_CODE=${BUSINESS_CODE:-bu1}
 export WORKLOAD_PROJECT_NUMBER=$(terraform -chdir="gcp-projects/business_unit_1/production" output -raw secure_cicd_project_number)
 
 # 2. Retrieve App Infra Pipeline Project Number
-export INFRA_PIPELINE_PROJECT_ID=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -raw cloudbuild_project_id)
+export INFRA_PIPELINE_PROJECT_ID=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -raw cicd_project_id)
 export INFRA_PIPELINE_PROJECT_NUMBER=$(gcloud projects describe "${INFRA_PIPELINE_PROJECT_ID}" --format="value(projectNumber)")
 
 # 3. Retrieve Secrets, KMS, and Spoke Network Project Numbers
@@ -572,7 +679,7 @@ export SECRETS_PROJECT_NUMBER=$(gcloud projects describe "${SECRETS_PROJECT_ID}"
 export KMS_PROJECT_ID=$(terraform -chdir="gcp-environments/envs/production" output -raw env_kms_project_id 2>/dev/null || terraform -chdir="gcp-projects/business_unit_1/production" output -raw env_kms_project_id)
 export KMS_PROJECT_NUMBER=$(gcloud projects describe "${KMS_PROJECT_ID}" --format="value(projectNumber)")
 
-export NCC_HUB_PROJECT_ID=$(terraform -chdir="gcp-networks/envs/production" output -raw interconnect_project_id)
+export NCC_HUB_PROJECT_ID=$(terraform -chdir="gcp-org/envs/shared" output -raw interconnect_project_id)
 export NCC_HUB_PROJECT_NUMBER=$(gcloud projects describe "${NCC_HUB_PROJECT_ID}" --format="value(projectNumber)")
 
 export SHARED_CICD_PROJECT_ID=$(terraform -chdir="gcp-bootstrap/envs/shared" output -raw cicd_project_id 2>/dev/null || terraform -chdir="gcp-bootstrap" output -raw cicd_project_id)
@@ -746,8 +853,8 @@ module "secure_cicd" {
 
   repository_type = "GITHUB"
   github_auth = {
-    secret_id         = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/github-pat/versions/latest"
-    app_id_secret_id  = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/github-app-id/versions/latest"
+    secret_id         = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/github-pat"
+    app_id_secret_id  = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/github-app-id"
     secret_project_id = data.terraform_remote_state.projects_env.outputs.env_secrets_project_id
   }
 
@@ -783,13 +890,13 @@ module "secure_cicd" {
 
   repository_type = "GITLAB"
   gitlab_auth = {
-    authorizer_credential_secret_id      = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-pat/versions/latest"
-    read_authorizer_credential_secret_id = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-read-token/versions/latest"
-    webhook_secret_id                    = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-webhook-secret/versions/latest"
+    authorizer_credential_secret_id      = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-pat"
+    read_authorizer_credential_secret_id = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-read-token"
+    webhook_secret_id                    = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-webhook-secret"
     secret_project_id                    = data.terraform_remote_state.projects_env.outputs.env_secrets_project_id
     # Optional for self-hosted GitLab Enterprise:
     # enterprise_host_uri              = "https://gitlab.example.com"
-    # enterprise_ca_certificate        = "projects/.../secrets/gitlab-ca-cert/versions/latest"
+    # enterprise_ca_certificate        = "projects/.../secrets/gitlab-ca-cert"
     # enterprise_service_directory     = "projects/.../locations/.../namespaces/.../services/..."
   }
 
@@ -810,6 +917,10 @@ module "secure_cicd" {
   }
 }
 ```
+
+#### Add the dynamic egress firewall rules
+
+In the same `bu1-example-app/business_unit_1/production/secure_cicd.tf` file add the following block for the egress firewall rules:
 
 ```hcl
 # ---------------------------------------------------------------------------------------------------------------------
