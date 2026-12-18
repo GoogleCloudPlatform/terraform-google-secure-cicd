@@ -126,15 +126,15 @@ sequenceDiagram
 
 ---
 
-## Zero-Trust Egress Firewall Policy & Dynamic Rules
+## Zero-Trust Egress Firewall Policy Rules
 
-The Terraform Example Foundation enforces a **zero-trust default deny egress rule** (`65530 DENY 0.0.0.0/0`) on the hierarchical/VPC firewall policy (`fp-bu1-firewalls`).
+The Terraform Example Foundation enforces a **zero-trust default deny egress rule** (`65530 DENY 0.0.0.0/0`) on the VPC network firewall policy (`fp-bu1-firewalls`) created by `foundation/network`.
 
-To allow private GKE clusters, worker nodes, and microservices to communicate without breaking zero-trust isolation, dynamic egress firewall rules are declared using Terraform `data` sources:
+To allow private GKE clusters, worker nodes, and microservices to communicate without breaking zero-trust isolation—and to ensure the rules exist **before** GKE provisions worker nodes on a greenfield deployment—explicit egress allow rules are declared alongside the spoke VPC in Step 1 (`4-projects`):
 
-1. **Rule 1000 (`fw-bu1-svpc-1000-e-a-allow-google-apis`)**: Permits egress to Google APIs Restricted VIP (`10.17.0.11:443`) for Cloud Build, Connect Gateway, Artifact Registry, Cloud KMS, and Container Analysis.
-2. **Rule 1100 (`fw-bu1-svpc-1100-e-a-allow-gke-master-tcp-443-10250`)**: Dynamically extracts master `/28` control plane CIDRs (`172.16.1.0/28`, `172.16.2.0/28`, `172.16.3.0/28`) from `data.google_container_cluster` and allows Kubelet registration and control plane traffic on `TCP 443` and `TCP 10250`.
-3. **Rule 1200 (`fw-bu1-svpc-1200-e-a-allow-gke-cluster-internal`)**: Dynamically extracts Pod CIDRs (`10.11.0.0/16`, `10.12.0.0/16`, `10.13.0.0/16`) and Service CIDRs (`10.101.0.0/20`, `10.102.0.0/20`, `10.103.0.0/20`) and permits:
+1. **Rule 1000 (`fw-bu1-svpc-1000-e-a-allow-google-apis`)**: Created automatically by `foundation/network`. Permits egress to the Google APIs Private Service Connect / Restricted VIP (`<PRIVATE_SERVICE_CONNECT_IP>:443`, configured via `var.ncc_private_service_connect_ip`) for Cloud Build, Connect Gateway, Artifact Registry, Cloud KMS, and Container Analysis.
+2. **Rule 1100 (`fw-bu1-svpc-1100-e-a-allow-gke-master-tcp-443-10250`)**: Permits Kubelet registration and control plane traffic on `TCP 443` and `TCP 10250` to the private GKE master `/28` CIDRs (`172.16.1.0/28`, `172.16.2.0/28`, `172.16.3.0/28`).
+3. **Rule 1200 (`fw-bu1-svpc-1200-e-a-allow-gke-cluster-internal`)**: Permits intra-cluster traffic across the Pod CIDRs (`10.11.0.0/16`, `10.12.0.0/16`, `10.13.0.0/16`) and Service CIDRs (`10.101.0.0/20`, `10.102.0.0/20`, `10.103.0.0/20`):
    - `UDP 53` & `TCP 53` for CoreDNS cluster DNS resolution.
    - `TCP 80, 5432, 8080` for backend microservices and databases (PostgreSQL, Spring Boot services, Frontend).
 
@@ -144,11 +144,13 @@ To allow private GKE clusters, worker nodes, and microservices to communicate wi
 
 ### Code
 - [terraform-example-foundation](https://github.com/terraform-google-modules/terraform-example-foundation/tree/v7.0.0) version `v7.0.0` or `v8.0.0` deployed through at least step `4-projects`.
-- You must have the **Service Account User** (`roles/iam.serviceAccountUser`) role on the Terraform Service Accounts created in the foundation Seed Project:
+- You must have the **Service Account Token Creator** (`roles/iam.serviceAccountTokenCreator`) role (to allow service account impersonation) on the Foundation Terraform Service Accounts:
   - `sa-terraform-bootstrap@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
+  - `sa-terraform-org@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
   - `sa-terraform-env@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
   - `sa-terraform-net@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
   - `sa-terraform-proj@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
+  - `sa-tf-bu1-example-app@<INFRA_PIPELINE_PROJECT_ID>.iam.gserviceaccount.com` (in the BU1 application infrastructure pipeline project)
 
 ### Software
 Install the following local dependencies:
@@ -175,6 +177,7 @@ For these instructions, we assume:
 - The following folder layout exists in your local environment:
 
 ```text
+terraform-google-secure-cicd/
 gcp-bootstrap/
 gcp-org/
 gcp-environments/
@@ -375,6 +378,61 @@ module "secure_cicd_ncc_vpc" {
   }
 }
 
+resource "google_compute_network_firewall_policy_rule" "allow_gke_master_egress" {
+  project         = module.secure_cicd_project.project_id
+  firewall_policy = "fp-${var.business_code}-firewalls"
+  priority        = 1100
+  rule_name       = "fw-${var.business_code}-svpc-1100-e-a-allow-gke-master-tcp-443-10250"
+  direction       = "EGRESS"
+  action          = "allow"
+  description     = "Allow egress from GKE worker nodes to private cluster master control planes"
+  enable_logging  = true
+
+  match {
+    # Matches the deterministic master_ipv4_cidr_block ranges in examples/standalone_single_project/gke.tf
+    dest_ip_ranges = [
+      "172.16.1.0/28", # dev master CIDR
+      "172.16.2.0/28", # qa master CIDR
+      "172.16.3.0/28", # prod master CIDR
+    ]
+    layer4_configs {
+      ip_protocol = "tcp"
+      ports       = ["443", "10250"]
+    }
+  }
+
+  depends_on = [module.secure_cicd_ncc_vpc]
+}
+
+resource "google_compute_network_firewall_policy_rule" "allow_gke_cluster_internal_egress" {
+  project         = module.secure_cicd_project.project_id
+  firewall_policy = "fp-${var.business_code}-firewalls"
+  priority        = 1200
+  rule_name       = "fw-${var.business_code}-svpc-1200-e-a-allow-gke-cluster-internal"
+  direction       = "EGRESS"
+  action          = "allow"
+  description     = "Allow intra-cluster egress between GKE pods and services across worker nodes including CoreDNS"
+  enable_logging  = true
+
+  match {
+    dest_ip_ranges = [
+      "10.11.0.0/16", "10.101.0.0/20", # dev pods & services
+      "10.12.0.0/16", "10.102.0.0/20", # qa pods & services
+      "10.13.0.0/16", "10.103.0.0/20", # prod pods & services
+    ]
+    layer4_configs {
+      ip_protocol = "tcp"
+      ports       = ["53", "80", "5432", "8080"]
+    }
+    layer4_configs {
+      ip_protocol = "udp"
+      ports       = ["53"]
+    }
+  }
+
+  depends_on = [module.secure_cicd_ncc_vpc]
+}
+
 resource "google_project_iam_member" "sa_secrets_admin" {
   count   = lookup(local.app_infra_pipeline_service_accounts, "${var.business_code}-example-app", null) != null ? 1 : 0
   project = local.env_secrets_project_id
@@ -383,9 +441,18 @@ resource "google_project_iam_member" "sa_secrets_admin" {
 }
 ```
 
-### 1.2. Export Project Outputs
+### 1.2. Expose `env_secrets_project_id` and Export Project Outputs
 
-Add outputs in `gcp-projects/modules/base_env/outputs.tf` and pass them through `gcp-projects/business_unit_1/production/outputs.tf`:
+1. In `gcp-projects/modules/base_env/remote.tf`, expose `env_secrets_project_id` from the `environments_env` remote state inside the `locals` block (`kms_project_id` is already defined there):
+
+```hcl
+locals {
+  # ... existing locals ...
+  env_secrets_project_id = data.terraform_remote_state.environments_env.outputs.env_secrets_project_id
+}
+```
+
+2. Add outputs in `gcp-projects/modules/base_env/outputs.tf`:
 
 ```hcl
 output "secure_cicd_project_id" {
@@ -407,9 +474,14 @@ output "env_secrets_project_id" {
   description = "Project ID for Environment Secrets project."
   value       = local.env_secrets_project_id
 }
+
+output "env_kms_project_id" {
+  description = "Project ID for Environment KMS project."
+  value       = local.kms_project_id
+}
 ```
 
-And in `gcp-projects/business_unit_1/production/outputs.tf`:
+3. Pass them through in `gcp-projects/business_unit_1/production/outputs.tf`:
 
 ```hcl
 output "secure_cicd_project_id" {
@@ -431,9 +503,66 @@ output "env_secrets_project_id" {
   description = "Project ID for Environment Secrets project."
   value       = module.env.env_secrets_project_id
 }
+
+output "env_kms_project_id" {
+  description = "Project ID for Environment KMS project."
+  value       = module.env.env_kms_project_id
+}
 ```
 
-### 1.3. Create Cloud Build 2nd-Gen Authentication Secrets (GitHub or GitLab)
+### 1.3. Enable Required APIs on the App Infra Pipeline Project
+
+All four Foundation `app_infra_pipeline` modules (`app_infra_pipeline_cb`, `app_infra_pipeline_github`, `app_infra_pipeline_gitlab`, and `app_infra_pipeline_local`) already wire `activate_apis = var.activate_apis` and merge it with their default APIs.
+
+In `gcp-projects/business_unit_1/shared/shared.auto.tfvars`, merge the following APIs into the `activate_apis` list (preserving any existing APIs already listed there):
+
+```hcl
+activate_apis = [
+  # ... existing APIs ...
+  "cloudbuild.googleapis.com",
+  "cloudkms.googleapis.com",
+  "serviceusage.googleapis.com",
+  "binaryauthorization.googleapis.com",
+  "clouddeploy.googleapis.com",
+  "container.googleapis.com",
+  "gkehub.googleapis.com",
+]
+```
+
+### 1.4. Commit and Apply `4-projects`
+
+Push to the `plan` branch first to review the Terraform plan, then merge to `production`:
+
+```bash
+cd gcp-projects
+git checkout plan || git checkout -b plan
+git add modules/base_env/secure_cicd_ncc_project.tf \
+  modules/base_env/remote.tf \
+  modules/base_env/outputs.tf \
+  business_unit_1/production/outputs.tf \
+  business_unit_1/shared/
+git commit -m "feat: add secure cicd workload project, spoke vpc, and pipeline apis"
+git push origin plan
+
+# After reviewing the plan build, merge to production:
+git checkout production
+git merge plan
+git push origin production
+cd ..
+```
+
+Wait for the `4-projects` apply build to finish, then retrieve the project outputs:
+
+```bash
+terraform -chdir="gcp-projects/business_unit_1/production" init
+export SERVICE_PROJECT_ID=$(terraform -chdir="gcp-projects/business_unit_1/production" output -raw secure_cicd_project_id)
+export SERVICE_PROJECT_NUMBER=$(terraform -chdir="gcp-projects/business_unit_1/production" output -raw secure_cicd_project_number)
+
+echo "Workload Project ID:     ${SERVICE_PROJECT_ID}"
+echo "Workload Project Number: ${SERVICE_PROJECT_NUMBER}"
+```
+
+### 1.5. Create Cloud Build 2nd-Gen Authentication Secrets (GitHub or GitLab)
 
 The Secure CI/CD module supports two external Git repository providers using Cloud Build 2nd-generation connections:
 - **GitHub (`repository_type = "GITHUB"`)**
@@ -441,33 +570,41 @@ The Secure CI/CD module supports two external Git repository providers using Clo
 
 In Google Cloud Foundation, secrets are centralized in the **Environment Secrets Project** (`prj-p-secrets-xxxx` / `local.env_secrets_project_id`) created in Stage `2-environments`.
 
-Retrieve the environment secrets project ID dynamically from the Foundation remote state:
+Retrieve the environment secrets project ID and application pipeline service account dynamically from the Foundation remote state (now that Step 1.4 has granted `roles/secretmanager.admin` to `sa-tf-bu1-example-app` on the secrets project):
 ```bash
+terraform -chdir="gcp-environments/envs/production" init
 export SECRETS_PROJECT_ID=$(terraform -chdir="gcp-environments/envs/production" output -raw env_secrets_project_id)
+
+terraform -chdir="gcp-projects/business_unit_1/shared" init
+export APP_INFRA_SA=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -json terraform_service_accounts | jq -r '.["bu1-example-app"]')
+
 echo "Secrets Project ID: ${SECRETS_PROJECT_ID}"
+echo "App Infra SA:       ${APP_INFRA_SA}"
 ```
 
 #### Option A: GitHub Authentication Secrets (`repository_type = "GITHUB"`)
-When deploying with GitHub, create the GitHub Personal Access Token (PAT) and GitHub App ID secrets:
+When deploying with GitHub, create the GitHub Personal Access Token (PAT) and GitHub App ID secrets.
+
+The GitHub PAT must be a **Token (classic)** with the following scopes:
+- `repo` (`repo:status`, `repo_deployment`, `public_repo`, `repo:invite`, `security_events`)
+- `user` (`read:user`)
 
 1. **GitHub Personal Access Token (`github-pat`)**:
    ```bash
    echo -n "<YOUR_GITHUB_PERSONAL_ACCESS_TOKEN>" | gcloud secrets create github-pat \
-     --project=${SECRETS_PROJECT_ID} \
+     --project="${SECRETS_PROJECT_ID}" \
+     --impersonate-service-account="${APP_INFRA_SA}" \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 2. **GitHub App ID (`github-app-id`)**:
    ```bash
    echo -n "<YOUR_GITHUB_APP_ID>" | gcloud secrets create github-app-id \
-     --project=${SECRETS_PROJECT_ID} \
+     --project="${SECRETS_PROJECT_ID}" \
+     --impersonate-service-account="${APP_INFRA_SA}" \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 #### Option B: GitLab Authentication Secrets (`repository_type = "GITLAB"`)
@@ -477,61 +614,36 @@ When deploying with GitLab (GitLab.com or self-hosted GitLab Enterprise), create
    Requires `api` and `read_api` scopes to manage repository connections and webhooks.
    ```bash
    echo -n "<YOUR_GITLAB_AUTHORIZER_PAT>" | gcloud secrets create gitlab-pat \
-     --project=${SECRETS_PROJECT_ID} \
+     --project="${SECRETS_PROJECT_ID}" \
+     --impersonate-service-account="${APP_INFRA_SA}" \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 2. **GitLab Read Authorizer Token (`gitlab-read-token`)**:
    Requires `read_api` scope for Cloud Build worker clones.
    ```bash
    echo -n "<YOUR_GITLAB_READ_TOKEN>" | gcloud secrets create gitlab-read-token \
-     --project=${SECRETS_PROJECT_ID} \
+     --project="${SECRETS_PROJECT_ID}" \
+     --impersonate-service-account="${APP_INFRA_SA}" \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 3. **GitLab Webhook Secret (`gitlab-webhook-secret`)**:
    A random secret string used by Cloud Build to validate incoming GitLab webhooks.
    ```bash
    openssl rand -base64 24 | tr -d '\n' | gcloud secrets create gitlab-webhook-secret \
-     --project=${SECRETS_PROJECT_ID} \
+     --project="${SECRETS_PROJECT_ID}" \
+     --impersonate-service-account="${APP_INFRA_SA}" \
      --data-file=- \
-     --replication-policy="automatic" \
-     --rotation-period="2592000s" \
-     --next-rotation-time="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+30d +%Y-%m-%dT%H:%M:%SZ)"
+     --replication-policy="automatic"
    ```
 
 > [!IMPORTANT]
-> **Why Explicit Secret Replication & Rotation Policy Configuration Is Critical:**
+> **Why Explicit Secret Replication Configuration Is Critical:**
 > - **Replication Policy:** In enterprise environments governed by Google Cloud Foundation, organization policies (`constraints/gcp.resourceLocations` or `constraints/secretmanager.restrictReplication`) enforce strict data residency and high availability requirements. Explicitly specifying `--replication-policy="automatic"` (or user-managed regional replication matching your Foundation primary/secondary regions) ensures your secrets conform to organization policy constraints and maintain high availability across regions.
-> - **30-Day Rotation Schedule:** Setting `--rotation-period="2592000s"` (30 days) enforces security compliance for rotating external API access credentials.
 > - **Cross-Project Access:** In Foundation Step 1.1, the resource `google_project_iam_member.sa_secrets_admin` automatically grants `roles/secretmanager.admin` on the secrets project to the application infrastructure pipeline service account (`sa-tf-bu1-example-app@...`). This allows Terraform to verify the secrets and grant Cloud Build's Service Agent (`service-<PROJECT_NUMBER>@gcp-sa-cloudbuild.iam.gserviceaccount.com`) read access (`roles/secretmanager.secretAccessor`) during GitHub/GitLab connection provisioning.
-
-### 1.4. Commit and Apply `4-projects`
-
-```bash
-cd gcp-projects
-git checkout production
-git add modules/base_env/secure_cicd_ncc_project.tf modules/base_env/outputs.tf business_unit_1/production/outputs.tf
-git commit -m "feat: add secure cicd workload project and spoke vpc"
-git push origin production
-```
-
-Retrieve the project outputs:
-
-```bash
-terraform -chdir="business_unit_1/production" init
-export SERVICE_PROJECT_ID=$(terraform -chdir="business_unit_1/production" output -raw secure_cicd_project_id)
-export SERVICE_PROJECT_NUMBER=$(terraform -chdir="business_unit_1/production" output -raw secure_cicd_project_number)
-
-echo "Workload Project ID:     ${SERVICE_PROJECT_ID}"
-echo "Workload Project Number: ${SERVICE_PROJECT_NUMBER}"
-```
 
 ---
 
@@ -551,32 +663,39 @@ When VPC Service Controls are enforced (`enforce_vpcsc = true`), you must declar
 
 ### 2.1. Retrieve Project Numbers of All Participating Foundation Projects
 
-Retrieve the numeric project IDs for all participating projects from your Foundation remote states:
+Retrieve the numeric project IDs for all participating projects from your Foundation remote states (impersonating `sa-terraform-org` for `gcloud projects describe`):
 
 ```bash
-# Set default region and business code
-export REGION=${REGION:-us-central1}
-export BUSINESS_CODE=${BUSINESS_CODE:-bu1}
+# 1. Retrieve Shared CI/CD Project Number and Org Terraform SA (0-bootstrap)
+terraform -chdir="gcp-bootstrap/envs/shared" init
+export SHARED_CICD_PROJECT_NUMBER=$(terraform -chdir="gcp-bootstrap/envs/shared" output -raw cloudbuild_project_number 2>/dev/null || terraform -chdir="gcp-bootstrap/envs/shared" output -raw cicd_project_number)
+export ORG_TERRAFORM_SA=$(terraform -chdir="gcp-bootstrap/envs/shared" output -raw organization_step_terraform_service_account_email)
 
-# 1. Retrieve Workload Project Number (from Step 1)
+# 2. Retrieve Workload Project Number (from Step 1)
+terraform -chdir="gcp-projects/business_unit_1/production" init
 export WORKLOAD_PROJECT_NUMBER=$(terraform -chdir="gcp-projects/business_unit_1/production" output -raw secure_cicd_project_number)
 
-# 2. Retrieve App Infra Pipeline Project Number
-export INFRA_PIPELINE_PROJECT_ID=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -raw cloudbuild_project_id)
-export INFRA_PIPELINE_PROJECT_NUMBER=$(gcloud projects describe "${INFRA_PIPELINE_PROJECT_ID}" --format="value(projectNumber)")
+# 3. Retrieve App Infra Pipeline Project Number (works for Cloud Build, GitHub, GitLab, and Local Foundation deployments)
+terraform -chdir="gcp-projects/business_unit_1/shared" init
+export INFRA_PIPELINE_PROJECT_NUMBER=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -raw cloudbuild_project_number 2>/dev/null || terraform -chdir="gcp-projects/business_unit_1/shared" output -raw cicd_project_number)
 
-# 3. Retrieve Secrets, KMS, and Spoke Network Project Numbers
+# 4. Retrieve Secrets, KMS, and NCC Hub Project Numbers
+terraform -chdir="gcp-environments/envs/production" init
 export SECRETS_PROJECT_ID=$(terraform -chdir="gcp-environments/envs/production" output -raw env_secrets_project_id 2>/dev/null || terraform -chdir="gcp-projects/business_unit_1/production" output -raw env_secrets_project_id)
-export SECRETS_PROJECT_NUMBER=$(gcloud projects describe "${SECRETS_PROJECT_ID}" --format="value(projectNumber)")
+export SECRETS_PROJECT_NUMBER=$(gcloud projects describe "${SECRETS_PROJECT_ID}" \
+  --impersonate-service-account="${ORG_TERRAFORM_SA}" \
+  --format="value(projectNumber)")
 
 export KMS_PROJECT_ID=$(terraform -chdir="gcp-environments/envs/production" output -raw env_kms_project_id 2>/dev/null || terraform -chdir="gcp-projects/business_unit_1/production" output -raw env_kms_project_id)
-export KMS_PROJECT_NUMBER=$(gcloud projects describe "${KMS_PROJECT_ID}" --format="value(projectNumber)")
+export KMS_PROJECT_NUMBER=$(gcloud projects describe "${KMS_PROJECT_ID}" \
+  --impersonate-service-account="${ORG_TERRAFORM_SA}" \
+  --format="value(projectNumber)")
 
-export NCC_HUB_PROJECT_ID=$(terraform -chdir="gcp-networks/envs/production" output -raw interconnect_project_id)
-export NCC_HUB_PROJECT_NUMBER=$(gcloud projects describe "${NCC_HUB_PROJECT_ID}" --format="value(projectNumber)")
-
-export SHARED_CICD_PROJECT_ID=$(terraform -chdir="gcp-bootstrap/envs/shared" output -raw cicd_project_id 2>/dev/null || terraform -chdir="gcp-bootstrap" output -raw cicd_project_id)
-export SHARED_CICD_PROJECT_NUMBER=$(gcloud projects describe "${SHARED_CICD_PROJECT_ID}" --format="value(projectNumber)")
+terraform -chdir="gcp-networks/envs/shared" init
+export NCC_HUB_PROJECT_ID=$(terraform -chdir="gcp-networks/envs/shared" output -raw shared_vpc_host_project_id)
+export NCC_HUB_PROJECT_NUMBER=$(gcloud projects describe "${NCC_HUB_PROJECT_ID}" \
+  --impersonate-service-account="${ORG_TERRAFORM_SA}" \
+  --format="value(projectNumber)")
 
 echo "Workload Project Number:        ${WORKLOAD_PROJECT_NUMBER}"
 echo "Infra Pipeline Project Number:  ${INFRA_PIPELINE_PROJECT_NUMBER}"
@@ -588,31 +707,35 @@ echo "Shared CI/CD Project Number:    ${SHARED_CICD_PROJECT_NUMBER}"
 
 ### 2.2. Update `gcp-org/envs/shared/terraform.tfvars`
 
-Add the list of project numbers to `app_infra_target_project_numbers` and configure the comprehensive `secure_cicd_infra_workload_ingress` rule in `ingress_policies_map` (and `ingress_policies_dry_run_map` if evaluating in dry-run mode):
+Merge the participating project numbers into `app_infra_target_project_numbers`, merge the `secure_cicd_infra_workload_ingress` rule into `ingress_policies_map` (and `ingress_policies_dry_run_map` if evaluating in dry-run mode), and merge `secure_cicd_artifact_registry_storage_egress` into `egress_policies_map` (and `egress_policies_dry_run_map`) in `gcp-org/envs/shared/terraform.tfvars`. Do **not** overwrite existing entries in those lists or maps:
 
 ```hcl
 # Enable built-in Foundation application infrastructure ingress/egress rules
 required_egress_rules_app_infra  = true
 required_ingress_rules_app_infra = true
 
-# Declare all target project numbers accessed by the application infrastructure pipeline
+# Merge all target project numbers accessed by the application infrastructure pipeline
 app_infra_target_project_numbers = [
   "WORKLOAD_PROJECT_NUMBER",        # (Workload & GKE Project)
-  "INFRA_PIPELINE_PROJECT_NUMBER", # (App Infra Cloud Build Project)
-  "SECRETS_PROJECT_NUMBER",        # (Environment Secrets Project)
-  "KMS_PROJECT_NUMBER",            # (Environment KMS Project)
-  "NCC_HUB_PROJECT_NUMBER",        # (NCC Hub & Interconnect Project)
-  "SHARED_CICD_PROJECT_NUMBER"     # (Shared CI/CD Project)
+  "INFRA_PIPELINE_PROJECT_NUMBER",  # (App Infra Cloud Build Project)
+  "SECRETS_PROJECT_NUMBER",         # (Environment Secrets Project)
+  "KMS_PROJECT_NUMBER",             # (Environment KMS Project)
+  "NCC_HUB_PROJECT_NUMBER",         # (NCC Hub & Interconnect Project)
+  "SHARED_CICD_PROJECT_NUMBER"      # (Shared CI/CD Project)
 ]
 
-# Explicit Ingress Policy allowing Cross-Project Workload and CI/CD Operations
+# Explicit Ingress Policy scoped to participating CI/CD and workload source projects
 ingress_policies_map = {
   "secure_cicd_infra_workload_ingress" = {
     title = "Secure CI/CD Infrastructure and Workload Ingress"
     from = {
       identity_type = "ANY_IDENTITY"
       sources = {
-        access_levels = ["*"]
+        resources = [
+          "projects/WORKLOAD_PROJECT_NUMBER",
+          "projects/INFRA_PIPELINE_PROJECT_NUMBER",
+          "projects/SHARED_CICD_PROJECT_NUMBER"
+        ]
       }
     }
     to = {
@@ -689,6 +812,32 @@ ingress_policies_map = {
     }
   }
 }
+
+# Scoped Egress Policy allowing the workload project's Artifact Registry service agent
+# to provision its managed backing Cloud Storage bucket under enforced VPC-SC
+egress_policies_map = {
+  "secure_cicd_artifact_registry_storage_egress" = {
+    title = "Allow Secure CI/CD Artifact Registry Service Agent to provision backing GCS buckets"
+    from = {
+      identities = [
+        "serviceAccount:service-WORKLOAD_PROJECT_NUMBER@gcp-sa-artifactregistry.iam.gserviceaccount.com"
+      ]
+      sources = {
+        resources = [
+          "projects/WORKLOAD_PROJECT_NUMBER"
+        ]
+      }
+    }
+    to = {
+      resources = ["*"]
+      operations = {
+        "storage.googleapis.com" = {
+          methods = ["*"]
+        }
+      }
+    }
+  }
+}
 ```
 
 > [!NOTE]
@@ -696,21 +845,27 @@ ingress_policies_map = {
 
 ### 2.3. Commit and Apply `1-org`
 
-Commit and push the changes to execute `terraform apply` via your Foundation CI/CD pipeline (or direct local execution):
+Push to the `plan` branch first to review the Terraform plan, then merge to `production`:
 
 ```bash
 cd gcp-org
-git checkout production
+git checkout plan || git checkout -b plan
 git add envs/shared/terraform.tfvars
 git commit -m "feat: add multi-project secure cicd ingress policies to vpc-sc perimeter"
+git push origin plan
+
+# After reviewing the plan build, merge to production:
+git checkout production
+git merge plan
 git push origin production
+cd ..
 ```
 
 ---
 
 ## Step 3: Deploy Application Infrastructure (`5-app-infra` / `bu1-example-app`)
 
-Deploy the Secure CI/CD infrastructure module and the dynamic least-privilege egress firewall rules through the GitOps application infrastructure pipeline.
+Deploy the Secure CI/CD infrastructure module through the GitOps application infrastructure pipeline.
 
 ### 3.1. Configure `bu1-example-app/business_unit_1/production/secure_cicd.tf`
 
@@ -741,13 +896,13 @@ module "secure_cicd" {
   project_id             = data.terraform_remote_state.projects_env.outputs.secure_cicd_project_id
   region                 = local.default_region
   app_name               = "secure-app"
-  private_worker_pool_id = null
+  private_worker_pool_id = null # null provisions a dedicated private worker pool in the workload project
   network_name           = data.terraform_remote_state.projects_env.outputs.secure_cicd_spoke_network_name
 
   repository_type = "GITHUB"
   github_auth = {
-    secret_id         = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/github-pat/versions/latest"
-    app_id_secret_id  = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/github-app-id/versions/latest"
+    secret_id         = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/github-pat"
+    app_id_secret_id  = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/github-app-id"
     secret_project_id = data.terraform_remote_state.projects_env.outputs.env_secrets_project_id
   }
 
@@ -778,18 +933,18 @@ module "secure_cicd" {
   project_id             = data.terraform_remote_state.projects_env.outputs.secure_cicd_project_id
   region                 = local.default_region
   app_name               = "secure-app"
-  private_worker_pool_id = null
+  private_worker_pool_id = null # null provisions a dedicated private worker pool in the workload project
   network_name           = data.terraform_remote_state.projects_env.outputs.secure_cicd_spoke_network_name
 
   repository_type = "GITLAB"
   gitlab_auth = {
-    authorizer_credential_secret_id      = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-pat/versions/latest"
-    read_authorizer_credential_secret_id = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-read-token/versions/latest"
-    webhook_secret_id                    = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-webhook-secret/versions/latest"
+    authorizer_credential_secret_id      = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-pat"
+    read_authorizer_credential_secret_id = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-read-token"
+    webhook_secret_id                    = "projects/${data.terraform_remote_state.projects_env.outputs.env_secrets_project_id}/secrets/gitlab-webhook-secret"
     secret_project_id                    = data.terraform_remote_state.projects_env.outputs.env_secrets_project_id
     # Optional for self-hosted GitLab Enterprise:
     # enterprise_host_uri              = "https://gitlab.example.com"
-    # enterprise_ca_certificate        = "projects/.../secrets/gitlab-ca-cert/versions/latest"
+    # enterprise_ca_certificate        = "projects/.../secrets/gitlab-ca-cert"
     # enterprise_service_directory     = "projects/.../locations/.../namespaces/.../services/..."
   }
 
@@ -811,80 +966,22 @@ module "secure_cicd" {
 }
 ```
 
-```hcl
-# ---------------------------------------------------------------------------------------------------------------------
-# Dynamic Zero-Trust Egress Firewall Rules (Attached to fp-<BUSINESS_CODE>-firewalls)
-# ---------------------------------------------------------------------------------------------------------------------
-
-data "google_container_cluster" "gke_clusters" {
-  for_each = module.secure_cicd.gke_cluster_names
-
-  name     = each.value
-  location = local.default_region
-  project  = data.terraform_remote_state.projects_env.outputs.secure_cicd_project_id
-
-  depends_on = [module.secure_cicd]
-}
-
-resource "google_compute_network_firewall_policy_rule" "allow_gke_master_egress" {
-  project         = data.terraform_remote_state.projects_env.outputs.secure_cicd_project_id
-  firewall_policy = "fp-${local.business_unit}-firewalls"
-  priority        = 1100
-  rule_name       = "fw-${local.business_unit}-svpc-1100-e-a-allow-gke-master-tcp-443-10250"
-  direction       = "EGRESS"
-  action          = "allow"
-  description     = "Allow egress from GKE worker nodes to private cluster master control planes"
-  enable_logging  = true
-
-  match {
-    dest_ip_ranges = [
-      for cluster in data.google_container_cluster.gke_clusters :
-      cluster.private_cluster_config[0].master_ipv4_cidr_block
-    ]
-    layer4_configs {
-      ip_protocol = "tcp"
-      ports       = ["443", "10250"]
-    }
-  }
-}
-
-resource "google_compute_network_firewall_policy_rule" "allow_gke_cluster_internal_egress" {
-  project         = data.terraform_remote_state.projects_env.outputs.secure_cicd_project_id
-  firewall_policy = "fp-${local.business_unit}-firewalls"
-  priority        = 1200
-  rule_name       = "fw-${local.business_unit}-svpc-1200-e-a-allow-gke-cluster-internal"
-  direction       = "EGRESS"
-  action          = "allow"
-  description     = "Allow intra-cluster egress between GKE pods and services across worker nodes including CoreDNS"
-  enable_logging  = true
-
-  match {
-    dest_ip_ranges = distinct(flatten([
-      [for cluster in data.google_container_cluster.gke_clusters : cluster.cluster_ipv4_cidr],
-      [for cluster in data.google_container_cluster.gke_clusters : cluster.services_ipv4_cidr]
-    ]))
-    layer4_configs {
-      ip_protocol = "tcp"
-      ports       = ["53", "80", "5432", "8080"]
-    }
-    layer4_configs {
-      ip_protocol = "udp"
-      ports       = ["53"]
-    }
-  }
-}
-```
-
 ### 3.2. Commit and Apply `bu1-example-app`
 
-Push the changes to execute `terraform apply` via the Cloud Build infrastructure pipeline:
+Push to the `plan` branch first to review the Terraform plan, then merge to `production`:
 
 ```bash
 cd bu1-example-app
-git checkout production
+git checkout plan || git checkout -b plan
 git add business_unit_1/production/secure_cicd.tf
-git commit -m "feat: deploy secure-cicd module and dynamic egress firewall rules"
+git commit -m "feat: deploy secure-cicd module"
+git push origin plan
+
+# After reviewing the plan build, merge to production:
+git checkout production
+git merge plan
 git push origin production
+cd ..
 ```
 
 ---
@@ -945,15 +1042,15 @@ secure-pipeline-cd/
 
 #### Step-by-Step Setup
 
-1. Export the path to your local clone of the `terraform-google-secure-cicd` blueprint repository:
+1. Export the path to your local clone of the `terraform-google-secure-cicd` blueprint repository (from the workspace root):
    ```bash
-   export SECURE_CICD_REPO_DIR="<PATH_TO_LOCAL_TERRAFORM_GOOGLE_SECURE_CICD>"
+   export SECURE_CICD_REPO_DIR="$(pwd)/terraform-google-secure-cicd"
    ```
 
 2. Initialize a temporary local working directory:
    ```bash
-   mkdir -p ~/secure-cicd-workspace/cd-repo
-   cd ~/secure-cicd-workspace/cd-repo
+   mkdir -p secure-cicd-workspace/cd-repo
+   cd secure-cicd-workspace/cd-repo
    git init
    git checkout -b main
    ```
@@ -963,7 +1060,7 @@ secure-pipeline-cd/
    cp "${SECURE_CICD_REPO_DIR}/build/cloudbuild-cd.yaml" .
    ```
 
-4. Commit and push the configuration to your remote Git provider:
+4. Commit and push the configuration to your remote Git provider, then return to the workspace root:
 
    **Option A: GitHub**
    ```bash
@@ -971,6 +1068,7 @@ secure-pipeline-cd/
    git commit -m "feat: initial commit for post-deployment verification triggers"
    git remote add origin https://github.com/<YOUR_GITHUB_ORG>/secure-pipeline-foundation-cd.git
    git push -u origin main
+   cd ../..
    ```
 
    **Option B: GitLab (GitLab.com or Self-Hosted GitLab Enterprise)**
@@ -981,6 +1079,7 @@ secure-pipeline-cd/
    # For Self-Hosted GitLab Enterprise:
    # git remote add origin https://<YOUR_GITLAB_HOST>/<YOUR_GITLAB_GROUP>/secure-pipeline-foundation-cd.git
    git push -u origin main
+   cd ../..
    ```
 
 ---
@@ -1005,8 +1104,8 @@ secure-pipeline-ci/
 
 1. Initialize the application working directory and clone the Bank of Anthos application source code:
    ```bash
-   mkdir -p ~/secure-cicd-workspace/ci-repo
-   cd ~/secure-cicd-workspace/ci-repo
+   mkdir -p secure-cicd-workspace/ci-repo
+   cd secure-cicd-workspace/ci-repo
    git clone --branch v0.5.11 https://github.com/GoogleCloudPlatform/bank-of-anthos.git .
    git checkout -b main
    ```
@@ -1020,7 +1119,7 @@ secure-pipeline-ci/
    cp -r "${SECURE_CICD_REPO_DIR}/examples/app_cicd/policies" .
    ```
 
-3. Commit and push the application code to your remote Git provider:
+3. Commit and push the application code to your remote Git provider, then return to the workspace root:
 
    **Option A: GitHub**
    ```bash
@@ -1028,6 +1127,7 @@ secure-pipeline-ci/
    git commit -m "feat: initial commit for Bank of Anthos microservices and secure CI pipeline"
    git remote add origin https://github.com/<YOUR_GITHUB_ORG>/secure-pipeline-foundation-ci.git
    git push -u origin main
+   cd ../..
    ```
 
    **Option B: GitLab (GitLab.com or Self-Hosted GitLab Enterprise)**
@@ -1038,16 +1138,20 @@ secure-pipeline-ci/
    # For Self-Hosted GitLab Enterprise:
    # git remote add origin https://<YOUR_GITLAB_HOST>/<YOUR_GITLAB_GROUP>/secure-pipeline-foundation-ci.git
    git push -u origin main
+   cd ../..
    ```
 
 ---
 
 ### 4.4. Continuous Integration Build & Multi-Attestor Promotion Progression
 
-Set standard environment variables for your workload project and region:
+Retrieve the workload project ID, region, and application pipeline service account dynamically from Terraform outputs, then enable service account impersonation for the `gcloud` commands below:
 ```bash
-export REGION=${REGION:-us-central1}
+export REGION=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -raw default_region)
+export APP_INFRA_SA=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -json terraform_service_accounts | jq -r '.["bu1-example-app"]')
 export SERVICE_PROJECT_ID=$(terraform -chdir="gcp-projects/business_unit_1/production" output -raw secure_cicd_project_id)
+
+export CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="${APP_INFRA_SA}"
 ```
 
 #### 1. Monitor CI Build & Automated Dev Deployment
@@ -1120,7 +1224,7 @@ RELEASE_NAME=$(gcloud deploy releases list \
   --project=${SERVICE_PROJECT_ID} \
   --region=${REGION} \
   --limit=1 \
-  --format="value(name)")
+  --format="value(name.basename())")
 
 # Promote release to production target
 gcloud deploy releases promote \
@@ -1131,7 +1235,7 @@ gcloud deploy releases promote \
   --region=${REGION} \
   --quiet
 
-# Advance progressive canary rollout: 10% -> 50% -> 100% (stable)
+# Retrieve production rollout name
 ROLLOUT_NAME=$(gcloud deploy rollouts list \
   --release=${RELEASE_NAME} \
   --delivery-pipeline=secure-app-pipeline \
@@ -1139,8 +1243,17 @@ ROLLOUT_NAME=$(gcloud deploy rollouts list \
   --project=${SERVICE_PROJECT_ID} \
   --region=${REGION} \
   --limit=1 \
-  --format="value(name)")
+  --format="value(name.basename())")
 
+# Advance progressive canary rollout: 10% -> 50%
+gcloud deploy rollouts advance ${ROLLOUT_NAME} \
+  --release=${RELEASE_NAME} \
+  --delivery-pipeline=secure-app-pipeline \
+  --project=${SERVICE_PROJECT_ID} \
+  --region=${REGION} \
+  --quiet
+
+# Once the 50% phase finishes deploying, advance again to 100% (stable):
 gcloud deploy rollouts advance ${ROLLOUT_NAME} \
   --release=${RELEASE_NAME} \
   --delivery-pipeline=secure-app-pipeline \
@@ -1205,42 +1318,56 @@ To tear down the Secure CI/CD Pipeline and its supporting workload infrastructur
 
 ### 1. Destroy Application Infrastructure & Pipeline (`5-app-infra` / `bu1-example-app`)
 
-1. Remove `secure_cicd.tf` and `secure_cicd_outputs.tf` from `bu1-example-app/business_unit_1/production/`:
+1. Remove `secure_cicd.tf` from `bu1-example-app/business_unit_1/production/`:
    ```bash
    cd bu1-example-app
-   git checkout production
-   git rm business_unit_1/production/secure_cicd.tf business_unit_1/production/secure_cicd_outputs.tf
+   git checkout plan || git checkout -b plan
+   git rm business_unit_1/production/secure_cicd.tf
    git commit -m "destroy: remove secure cicd application pipeline and gke clusters"
+   git push origin plan
+
+   # After reviewing the plan build, merge to production:
+   git checkout production
+   git merge plan
    git push origin production
+   cd ..
    ```
-2. Cloud Build executes `terraform apply`, destroying all 3 GKE clusters (`dev`, `qa`, `prod`), Cloud Deploy delivery pipeline and targets, Binary Authorization attestors and policy, Artifact Registry repositories, and dynamic firewall rules.
+2. Cloud Build executes `terraform apply`, destroying all 3 GKE clusters (`dev`, `qa`, `prod`), the dedicated Cloud Build private worker pool, Cloud Deploy delivery pipeline and targets, Binary Authorization attestors and policy, and Artifact Registry repositories.
 
 ### 2. Destroy Workload Project & Spoke VPC (`4-projects` / `gcp-projects`)
 
-1. Remove `secure_cicd_ncc_project.tf` from `gcp-projects/modules/base_env/` and remove its corresponding output blocks from `gcp-projects/modules/base_env/outputs.tf` and `gcp-projects/business_unit_1/production/outputs.tf`:
+1. Remove `secure_cicd_ncc_project.tf` from `gcp-projects/modules/base_env/`, remove its corresponding output blocks from `gcp-projects/modules/base_env/outputs.tf` and `gcp-projects/business_unit_1/production/outputs.tf`, and optionally revert the `env_secrets_project_id` local in `gcp-projects/modules/base_env/remote.tf` (if unused by other workloads):
    ```bash
    cd gcp-projects
-   git checkout production
+   git checkout plan || git checkout -b plan
    git rm modules/base_env/secure_cicd_ncc_project.tf
-   git add modules/base_env/outputs.tf business_unit_1/production/outputs.tf
+   git add modules/base_env/outputs.tf modules/base_env/remote.tf business_unit_1/production/outputs.tf
    git commit -m "destroy: remove secure cicd workload project and spoke vpc"
+   git push origin plan
+
+   # After reviewing the plan build, merge to production:
+   git checkout production
+   git merge plan
    git push origin production
+   cd ..
    ```
-2. Cloud Build executes `terraform apply`, cleanly destroying the dedicated workload project (`prj-<ENV>-<BU>-secure-cicd-xxxx`), its perimeter resource attachment, and the NCC spoke VPC (`vpc-<BU>-secure-cicd-spoke`).
+2. Cloud Build executes `terraform apply`, cleanly destroying the dedicated workload project (`prj-<ENV>-<BU>-secure-cicd-xxxx`), its perimeter resource attachment, the NCC spoke VPC (`vpc-<BU>-secure-cicd-spoke`), and its egress firewall rules.
 
 ### 3. Revert VPC Service Controls Rules & Project Numbers (`1-org` / `gcp-org`)
 
-1. In `gcp-org/envs/shared/terraform.tfvars`, revert the workload ingress policy map and clear the target project numbers:
-   ```hcl
-   ingress_policies_map             = {}
-   app_infra_target_project_numbers = []
-   ```
+1. In `gcp-org/envs/shared/terraform.tfvars`, remove **only** the `secure_cicd_infra_workload_ingress` entry from `ingress_policies_map` (and `ingress_policies_dry_run_map` if present), the `secure_cicd_artifact_registry_storage_egress` entry from `egress_policies_map` (and `egress_policies_dry_run_map` if present), and the Secure CI/CD workload project number from `app_infra_target_project_numbers` (preserve all other Foundation and workload entries).
 2. Commit and push the changes:
    ```bash
    cd gcp-org
-   git checkout production
+   git checkout plan || git checkout -b plan
    git add envs/shared/terraform.tfvars
    git commit -m "chore: revert secure cicd vpc-sc ingress rules and project numbers"
+   git push origin plan
+
+   # After reviewing the plan build, merge to production:
+   git checkout production
+   git merge plan
    git push origin production
+   cd ..
    ```
 3. Cloud Build applies the updated perimeter configuration, removing the workload project numbers from the perimeter ingress/egress rules and closing the access paths previously opened for the Secure CI/CD private worker pool.
